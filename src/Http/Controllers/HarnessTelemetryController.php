@@ -2,12 +2,16 @@
 
 namespace Phpkaiharness\Http\Controllers;
 
+use App\Models\DocumentationChunk;
+use App\Services\AiConfigHelper;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Routing\Controller;
 use Illuminate\Support\Facades\File;
+use Illuminate\Support\Facades\Redis;
 use Laravel\Ai\Ai;
+use Laravel\Ai\Prompts\AgentPrompt;
 use Phpkaiharness\Core\AgentLoop;
 use Phpkaiharness\Core\AgentSelector;
 use Phpkaiharness\Core\Registry\ToolRegistry;
@@ -16,6 +20,8 @@ use Phpkaiharness\Monitor\MonitorReport;
 use Phpkaiharness\Monitor\SqliteMonitorStore;
 use Phpkaiharness\Optimize\ContextCompactor;
 use Phpkaiharness\Optimize\Guardrails;
+use Phpkaiharness\Optimize\OntologicalContextInjector;
+use Phpkaiharness\Optimize\QuantumInferenceEngine;
 use Phpkaiharness\Optimize\SemanticCache;
 use Phpkaiharness\Session\SessionManager;
 use Phpkaiharness\Support\TraceEvaluator;
@@ -78,7 +84,87 @@ class HarnessTelemetryController extends Controller
 
         $config = config('harness');
 
-        return response()->view('harness::dashboard', compact('stats', 'sessions', 'dailyStats', 'config'));
+        $systemStatus = $this->buildSystemStatus($stats);
+
+        return response()->view('harness::dashboard', compact('stats', 'sessions', 'dailyStats', 'config', 'systemStatus'));
+    }
+
+    /**
+     * Build a live system-status payload for the dashboard.
+     *
+     * @param  array<string, mixed>  $stats
+     * @return array<string, mixed>
+     */
+    private function buildSystemStatus(array $stats): array
+    {
+        $embeddingConfig = ['provider' => '', 'model' => '', 'dimensions' => 0];
+        try {
+            $embeddingConfig = AiConfigHelper::configureEmbeddings();
+        } catch (\Throwable $e) {
+            $embeddingConfig['provider'] = (string) config('ai.default_for_embeddings', 'qwen');
+        }
+
+        $defaultConfig = ['provider' => config('harness.default.provider', 'ollama'), 'model' => config('harness.default.model', '')];
+        try {
+            $resolved = AiConfigHelper::configure();
+            $provider = $resolved['provider'] ?? $defaultConfig['provider'];
+            if (is_object($provider) && method_exists($provider, 'value')) {
+                $provider = $provider->value;
+            }
+            $defaultConfig['provider'] = (string) $provider;
+            $defaultConfig['model'] = (string) ($resolved['model'] ?? $defaultConfig['model']);
+        } catch (\Throwable $e) {
+            // keep harness defaults
+        }
+
+        $fgNodes = config('harness.feature_graph.nodes', []);
+        $activeFeatures = 0;
+        foreach ($fgNodes as $node) {
+            if ($node['enabled'] ?? false) {
+                $activeFeatures++;
+            }
+        }
+
+        $monitorDbPath = config('harness.cache.db_path') ?: SqliteMonitorStore::defaultDbPath();
+        $quantumDbPath = config('harness.quantum_harness.db_path') ?: (function_exists('storage_path') ? storage_path('app/phpkaiharness/agent_memory.sqlite') : '');
+
+        $redisStatus = 'unknown';
+        try {
+            if (config('harness.cache.redis.enabled', true)) {
+                $ping = Redis::connection(config('harness.cache.redis.connection', 'default'))->ping();
+                $pingString = (string) $ping;
+                $redisStatus = ($ping === true || $pingString === 'PONG' || $pingString === '+PONG') ? 'connected' : 'disconnected';
+            } else {
+                $redisStatus = 'disabled';
+            }
+        } catch (\Throwable $e) {
+            $redisStatus = 'error';
+        }
+
+        return [
+            'embedding_provider' => $embeddingConfig['provider'] ?? 'qwen',
+            'embedding_model' => $embeddingConfig['model'] ?? '',
+            'embedding_dimensions' => (int) ($embeddingConfig['dimensions'] ?? 0),
+            'default_provider' => $defaultConfig['provider'],
+            'default_model' => $defaultConfig['model'],
+            'config_mode' => config('harness.config_mode', 'philosophy'),
+            'active_feature_count' => $activeFeatures,
+            'total_feature_count' => count($fgNodes),
+            'semantic_cache_enabled' => (bool) config('harness.feature_graph.nodes.semantic_cache.enabled', true),
+            'ontology_injection_enabled' => (bool) config('harness.feature_graph.nodes.ontology_injection.enabled', true),
+            'quantum_harness_enabled' => (bool) config('harness.feature_graph.nodes.quantum_harness.enabled', true),
+            'redis_status' => $redisStatus,
+            'redis_enabled' => (bool) config('harness.cache.redis.enabled', true),
+            'session_isolation_enabled' => (bool) config('harness.session_isolation.enabled', true),
+            'telemetry_enabled' => (bool) config('harness.telemetry.enabled', true),
+            'monitor_db_path' => $monitorDbPath,
+            'quantum_db_path' => $quantumDbPath,
+            'monitor_db_size' => $monitorDbPath && File::exists($monitorDbPath) ? File::size($monitorDbPath) : 0,
+            'quantum_db_size' => $quantumDbPath && File::exists($quantumDbPath) ? File::size($quantumDbPath) : 0,
+            'total_sessions' => (int) ($stats['total_sessions'] ?? 0),
+            'total_llm_calls' => (int) ($stats['total_llm_calls'] ?? 0),
+            'total_tool_calls' => (int) ($stats['total_tool_calls'] ?? 0),
+        ];
     }
 
     /**
@@ -868,6 +954,109 @@ class HarnessTelemetryController extends Controller
             }
         }
 
+        // E1: Dirac Domain Distribution — aggregate complexity routing stats across all session DBs
+        if ($action === 'domain_distribution') {
+            $distribution = ['simple' => 0, 'complicated' => 0, 'complex' => 0, 'unknown' => 0];
+            $domainByDay = [];
+
+            $dbsToQuery = [];
+
+            if ($this->isolationEnabled && $this->sessionManager) {
+                // Collect all per-session monitor.db paths
+                $sessionsBase = $this->sessionManager->getBasePath();
+                if (is_dir($sessionsBase)) {
+                    foreach (new \FilesystemIterator($sessionsBase) as $entry) {
+                        if ($entry->isDir()) {
+                            $dbFile = $entry->getPathname().DIRECTORY_SEPARATOR.'monitor.db';
+                            if (file_exists($dbFile) && (int) @filesize($dbFile) > 0) {
+                                $dbsToQuery[] = $dbFile;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Always include global monitor.db
+            $globalDb = config('harness.cache.db_path') ?: SqliteMonitorStore::defaultDbPath();
+            if (file_exists($globalDb) && ! in_array($globalDb, $dbsToQuery)) {
+                $dbsToQuery[] = $globalDb;
+            }
+
+            foreach ($dbsToQuery as $dbFile) {
+                try {
+                    $pdo = new \PDO('sqlite:'.$dbFile);
+                    $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+
+                    // Extract complexity domain from session method field
+                    // (method stores 'executor-loop', 'fast-path-keyword', 'semantic-cache-hit', etc.)
+                    // Complexity domain is stored in harness_details payload for feature_matrix events
+                    $rows = $pdo->query(
+                        "SELECT
+                            COALESCE(json_extract(d.payload, '$.complexity'), 'simple') as domain,
+                            DATE(d.created_at) as day,
+                            COUNT(*) as cnt
+                         FROM harness_details d
+                         WHERE d.type = 'feature_matrix'
+                         GROUP BY domain, day
+                         ORDER BY day DESC"
+                    )->fetchAll(\PDO::FETCH_ASSOC);
+
+                    foreach ($rows as $row) {
+                        $domain = strtolower((string) ($row['domain'] ?? 'simple'));
+                        $cnt = (int) $row['cnt'];
+                        $day = (string) ($row['day'] ?? '');
+
+                        if (isset($distribution[$domain])) {
+                            $distribution[$domain] += $cnt;
+                        } else {
+                            $distribution['unknown'] += $cnt;
+                        }
+
+                        if ($day) {
+                            $domainByDay[$day][$domain] = ($domainByDay[$day][$domain] ?? 0) + $cnt;
+                        }
+                    }
+
+                    // Fallback: count sessions by method name as a proxy for domain
+                    // (fast-path-keyword → simple, semantic-cache → simple, executor-loop → varies)
+                    if (array_sum($distribution) === 0) {
+                        $methodRows = $pdo->query(
+                            'SELECT method, COUNT(*) as cnt FROM harness_sessions GROUP BY method'
+                        )->fetchAll(\PDO::FETCH_ASSOC);
+
+                        foreach ($methodRows as $mr) {
+                            $method = (string) $mr['method'];
+                            $cnt = (int) $mr['cnt'];
+                            if (str_contains($method, 'keyword') || str_contains($method, 'cache')) {
+                                $distribution['simple'] += $cnt;
+                            } else {
+                                $distribution['unknown'] += $cnt;
+                            }
+                        }
+                    }
+
+                    $pdo = null;
+                } catch (\Throwable $e) {
+                    // Skip unreadable DB
+                }
+            }
+
+            $total = max(1, array_sum($distribution));
+
+            return response()->json([
+                'success' => true,
+                'distribution' => $distribution,
+                'percentages' => [
+                    'simple' => round($distribution['simple'] / $total * 100, 1),
+                    'complicated' => round($distribution['complicated'] / $total * 100, 1),
+                    'complex' => round($distribution['complex'] / $total * 100, 1),
+                    'unknown' => round($distribution['unknown'] / $total * 100, 1),
+                ],
+                'total' => $total,
+                'by_day' => $domainByDay,
+            ]);
+        }
+
         return response()->json(['success' => false, 'error' => "Unknown action: $action"], 400);
     }
 
@@ -999,5 +1188,331 @@ class HarnessTelemetryController extends Controller
         $count = $manager->cleanupOld($maxAge);
 
         return response()->json(['success' => true, 'message' => "Cleaned up {$count} session(s) older than {$maxAge}h"]);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Memory Explorer Endpoints
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Explore quantum memory: node counts, recent nodes, edges, and entanglement pairs.
+     *
+     * GET /harness/api/quantum-memory
+     *
+     * Query params:
+     *   limit  int   Max nodes to return (default 20)
+     *   offset int   Pagination offset (default 0)
+     */
+    public function exploreQuantumMemory(Request $request): JsonResponse
+    {
+        try {
+            $engine = app(QuantumInferenceEngine::class);
+            $pdo = $engine->getPdo();
+
+            $limit = max(1, min(200, (int) $request->query('limit', 20)));
+            $offset = max(0, (int) $request->query('offset', 0));
+
+            $nodeCount = (int) $pdo->query('SELECT COUNT(*) FROM memory_nodes')->fetchColumn();
+            $edgeCount = (int) $pdo->query('SELECT COUNT(*) FROM memory_edges')->fetchColumn();
+            $entanglementCount = (int) $pdo->query('SELECT COUNT(*) FROM entanglement_pairs')->fetchColumn();
+            $vectorCount = (int) $pdo->query('SELECT COUNT(*) FROM memory_vectors')->fetchColumn();
+
+            $nodeStmt = $pdo->prepare('SELECT id, type, phase_angle, created_at, SUBSTR(content, 1, 120) AS preview FROM memory_nodes ORDER BY created_at DESC LIMIT :lim OFFSET :off');
+            $nodeStmt->bindValue(':lim', $limit, \PDO::PARAM_INT);
+            $nodeStmt->bindValue(':off', $offset, \PDO::PARAM_INT);
+            $nodeStmt->execute();
+            $nodes = $nodeStmt->fetchAll(\PDO::FETCH_ASSOC);
+
+            $edgeStmt = $pdo->prepare('SELECT id, source_id, target_id, edge_type, coherence_factor FROM memory_edges ORDER BY rowid DESC LIMIT :lim OFFSET :off');
+            $edgeStmt->bindValue(':lim', $limit, \PDO::PARAM_INT);
+            $edgeStmt->bindValue(':off', $offset, \PDO::PARAM_INT);
+            $edgeStmt->execute();
+            $edges = $edgeStmt->fetchAll(\PDO::FETCH_ASSOC);
+
+            $entStmt = $pdo->prepare('SELECT node_a_id, node_b_id, entanglement_force FROM entanglement_pairs ORDER BY rowid DESC LIMIT :lim OFFSET :off');
+            $entStmt->bindValue(':lim', $limit, \PDO::PARAM_INT);
+            $entStmt->bindValue(':off', $offset, \PDO::PARAM_INT);
+            $entStmt->execute();
+            $entanglements = $entStmt->fetchAll(\PDO::FETCH_ASSOC);
+
+            $dbPath = config('harness.quantum_harness.db_path')
+                ?: storage_path('app/phpkaiharness/agent_memory.sqlite');
+
+            return response()->json([
+                'success' => true,
+                'data' => [
+                    'db_path' => $dbPath,
+                    'db_size_bytes' => File::exists($dbPath) ? File::size($dbPath) : 0,
+                    'quantum_enabled' => (bool) config('harness.quantum_harness.enabled', true),
+                    'counts' => [
+                        'nodes' => $nodeCount,
+                        'vectors' => $vectorCount,
+                        'edges' => $edgeCount,
+                        'entanglements' => $entanglementCount,
+                    ],
+                    'recent_nodes' => $nodes,
+                    'recent_edges' => $edges,
+                    'recent_entanglements' => $entanglements,
+                    'pagination' => ['limit' => $limit, 'offset' => $offset],
+                ],
+            ]);
+        } catch (\Throwable $e) {
+            return response()->json(['success' => false, 'error' => $e->getMessage()], 500);
+        }
+    }
+
+    /**
+     * Explore the Semantic Cache: list cached prompt→response entries.
+     *
+     * GET /harness/api/semantic-cache
+     *
+     * Query params:
+     *   limit     int     Max entries (default 20)
+     *   namespace string  Filter by namespace (optional)
+     */
+    public function exploreSemanticCache(Request $request): JsonResponse
+    {
+        try {
+            $dbPath = config('harness.cache.db_path') ?: SqliteMonitorStore::defaultDbPath();
+            $pdo = new \PDO('sqlite:'.$dbPath);
+            $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+            $pdo->setAttribute(\PDO::ATTR_DEFAULT_FETCH_MODE, \PDO::FETCH_ASSOC);
+
+            $limit = max(1, min(200, (int) $request->query('limit', 20)));
+
+            // 1. Fetch from SQLite harness_sessions (String/Fuzzy Cache)
+            $sqliteSessionEntries = [];
+            $tableExists = (bool) $pdo->query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='harness_sessions'")->fetchColumn();
+            if ($tableExists) {
+                // Get reject patterns from config to filter out ineligible cache records
+                $cfg = config('harness.cache.eligibility', []);
+                $rejectPatterns = $cfg['reject_patterns'] ?? ['⚠️', 'cURL error', 'LLM execution error', 'iteration limit'];
+                $clauses = [
+                    "response != ''",
+                    "method != 'semantic-cache-hit'",
+                ];
+                foreach ($rejectPatterns as $pattern) {
+                    $escaped = str_replace("'", "''", $pattern);
+                    $clauses[] = "response NOT LIKE '%{$escaped}%'";
+                }
+                $rejectClause = implode(' AND ', $clauses);
+
+                $stmt = $pdo->prepare("SELECT id, prompt AS prompt_preview, response AS response_preview, created_at FROM harness_sessions WHERE {$rejectClause} ORDER BY created_at DESC LIMIT :lim");
+                $stmt->bindValue(':lim', $limit, \PDO::PARAM_INT);
+                $stmt->execute();
+                $sqliteSessionEntries = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+            }
+
+            // 2. Fetch from SQLite agent_memory.sqlite (Vector Semantic Memory Cache)
+            $sqliteVectorEntries = [];
+            $quantumDbPath = config('harness.quantum_harness.db_path') ?: storage_path('app/phpkaiharness/agent_memory.sqlite');
+            if (File::exists($quantumDbPath)) {
+                try {
+                    $qpdo = new \PDO('sqlite:'.$quantumDbPath);
+                    $qpdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+                    $qpdo->setAttribute(\PDO::ATTR_DEFAULT_FETCH_MODE, \PDO::FETCH_ASSOC);
+
+                    $memTableExists = (bool) $qpdo->query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='harness_memories'")->fetchColumn();
+                    if ($memTableExists) {
+                        $stmt = $qpdo->prepare("SELECT id, source, text AS response_preview, created_at FROM harness_memories WHERE source LIKE 'semantic-cache:%' ORDER BY id DESC LIMIT :lim");
+                        $stmt->bindValue(':lim', $limit, \PDO::PARAM_INT);
+                        $stmt->execute();
+                        $sqliteVectorEntries = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+
+                        // Clean up source prefix 'semantic-cache:' for cleaner display
+                        foreach ($sqliteVectorEntries as &$entry) {
+                            $entry['prompt_preview'] = str_starts_with($entry['source'], 'semantic-cache:')
+                                ? substr($entry['source'], 15)
+                                : $entry['source'];
+                            unset($entry['source']);
+                        }
+                    }
+                } catch (\Throwable $e) {
+                    // Non-fatal
+                }
+            }
+
+            // 3. Fetch from L1 Redis Cache
+            $redisEntries = [];
+            $redisEnabled = (bool) config('harness.cache.redis.enabled', true);
+            if ($redisEnabled && class_exists(Redis::class)) {
+                try {
+                    $redis = Redis::connection(config('harness.cache.redis.connection', 'default'));
+                    // Use connection client to scan for keys
+                    $keys = $redis->keys('harness:cache:core:*');
+                    if (! empty($keys)) {
+                        // Take most recent or limit
+                        $keys = array_slice($keys, 0, $limit);
+                        foreach ($keys as $key) {
+                            // Strip prefix if returned by connection client
+                            $cleanKey = str_replace('harness:cache:core:', '', $key);
+                            $val = $redis->get("harness:cache:core:{$cleanKey}");
+                            if ($val) {
+                                $data = json_decode($val, true);
+                                if ($data) {
+                                    $redisEntries[] = [
+                                        'key' => $cleanKey,
+                                        'prompt_preview' => $data['prompt'] ?? '',
+                                        'response_preview' => $data['response'] ?? '',
+                                        'created_at' => isset($data['created_at']) ? date('Y-m-d H:i:s', $data['created_at']) : null,
+                                    ];
+                                }
+                            }
+                        }
+                    }
+                } catch (\Throwable $e) {
+                    // Non-fatal
+                }
+            }
+
+            return response()->json([
+                'success' => true,
+                'data' => [
+                    'db_path' => $dbPath,
+                    'quantum_db_path' => $quantumDbPath,
+                    'cache_enabled' => (bool) config('harness.cache.enabled', true),
+                    'cache_threshold' => (float) config('harness.cache.threshold', 0.88),
+                    'redis_enabled' => $redisEnabled,
+                    'counts' => [
+                        'sqlite_session_entries' => count($sqliteSessionEntries),
+                        'sqlite_vector_entries' => count($sqliteVectorEntries),
+                        'redis_entries' => count($redisEntries),
+                    ],
+                    'sqlite_session_entries' => $sqliteSessionEntries,
+                    'sqlite_vector_entries' => $sqliteVectorEntries,
+                    'redis_entries' => $redisEntries,
+                ],
+            ]);
+        } catch (\Throwable $e) {
+            return response()->json(['success' => false, 'error' => $e->getMessage()], 500);
+        }
+    }
+
+    /**
+     * Explore Cognitive Graph Memory: extracted facts stored by CognitiveGraphMemory.
+     *
+     * GET /harness/api/cognitive-graph
+     *
+     * Query params:
+     *   limit     int     Max facts (default 30)
+     *   session   string  Filter by session ID (optional)
+     *   category  string  Filter by category (optional)
+     */
+    public function exploreCognitiveGraph(Request $request): JsonResponse
+    {
+        try {
+            $dbPath = config('harness.cache.db_path') ?: SqliteMonitorStore::defaultDbPath();
+            $pdo = new \PDO('sqlite:'.$dbPath);
+            $pdo->setAttribute(\PDO::ATTR_ERRMODE, \PDO::ERRMODE_EXCEPTION);
+            $pdo->setAttribute(\PDO::ATTR_DEFAULT_FETCH_MODE, \PDO::FETCH_ASSOC);
+
+            $limit = max(1, min(200, (int) $request->query('limit', 30)));
+            $session = $request->query('session');
+            $category = $request->query('category');
+
+            // Check facts table
+            $tableExists = (bool) $pdo->query("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='harness_facts'")->fetchColumn();
+            if (! $tableExists) {
+                return response()->json(['success' => true, 'data' => ['counts' => ['facts' => 0], 'facts' => [], 'note' => 'harness_facts table does not exist yet — CognitiveGraphMemory has not run yet']]);
+            }
+
+            $conditions = [];
+            $bindings = [];
+            if ($session) {
+                $conditions[] = 'session_id = :sid';
+                $bindings[':sid'] = $session;
+            }
+            if ($category) {
+                $conditions[] = 'category = :cat';
+                $bindings[':cat'] = $category;
+            }
+            $where = $conditions ? 'WHERE '.implode(' AND ', $conditions) : '';
+
+            $countSql = "SELECT COUNT(*) FROM harness_facts {$where}";
+            $cStmt = $pdo->prepare($countSql);
+            $cStmt->execute($bindings);
+            $total = (int) $cStmt->fetchColumn();
+
+            $sql = "SELECT id, session_id, fact, confidence, category, source_type, created_at FROM harness_facts {$where} ORDER BY created_at DESC LIMIT :lim";
+            $stmt = $pdo->prepare($sql);
+            $stmt->bindValue(':lim', $limit, \PDO::PARAM_INT);
+            foreach ($bindings as $k => $v) {
+                $stmt->bindValue($k, $v);
+            }
+            $stmt->execute();
+            $facts = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+
+            $catStmt = $pdo->query('SELECT category, COUNT(*) AS cnt FROM harness_facts GROUP BY category ORDER BY cnt DESC');
+            $categoryBreakdown = $catStmt->fetchAll(\PDO::FETCH_ASSOC);
+
+            return response()->json([
+                'success' => true,
+                'data' => [
+                    'db_path' => $dbPath,
+                    'cognitive_enabled' => (bool) config('harness.cognitive_memory.enabled', true),
+                    'counts' => ['facts' => $total],
+                    'category_breakdown' => $categoryBreakdown,
+                    'facts' => $facts,
+                    'filters' => ['session' => $session, 'category' => $category],
+                    'pagination' => ['limit' => $limit],
+                ],
+            ]);
+        } catch (\Throwable $e) {
+            return response()->json(['success' => false, 'error' => $e->getMessage()], 500);
+        }
+    }
+
+    /**
+     * Live-test the Ontology RAG injector: run a query and see which records are injected.
+     *
+     * GET /harness/api/ontology-rag
+     *
+     * Query params:
+     *   query      string  Semantic query to run (default: "elasticsearch sizing")
+     *   model      string  Eloquent model class to search (default: App\Models\DocumentationChunk)
+     *   threshold  float   Cosine similarity threshold (default: 0.30)
+     *   limit      int     Max records to retrieve (default: 5)
+     */
+    public function exploreOntologyRag(Request $request): JsonResponse
+    {
+        try {
+            $query = (string) ($request->query('query') ?: 'elasticsearch sizing');
+            $modelClass = (string) ($request->query('model') ?: DocumentationChunk::class);
+            $threshold = (float) ($request->query('threshold') ?: config('harness.ontology.similarity_threshold', 0.30));
+            $limit = max(1, min(20, (int) $request->query('limit', 5)));
+
+            if (! class_exists($modelClass)) {
+                return response()->json(['success' => false, 'error' => "Model class '{$modelClass}' not found"], 422);
+            }
+
+            $injector = new OntologicalContextInjector;
+
+            // Build a minimal AgentPrompt-like object for the injector
+            $fakePrompt = new AgentPrompt(
+                prompt: $query,
+                systemPrompt: '',
+            );
+
+            $metadata = [];
+            $injected = $injector->inject($fakePrompt, $modelClass, 'embedding', $threshold, $limit, $metadata);
+
+            return response()->json([
+                'success' => true,
+                'data' => [
+                    'query' => $query,
+                    'model_class' => $modelClass,
+                    'threshold' => $threshold,
+                    'limit' => $limit,
+                    'ontology_enabled' => (bool) config('harness.ontology.enabled', false),
+                    'embedding_provider' => $metadata['embedding_provider'] ?? 'unknown',
+                    'embedding_model' => $metadata['embedding_model'] ?? '',
+                    'evaluated_records' => $metadata['evaluated_records'] ?? [],
+                    'injected_context' => $metadata['injected_context'] ?? ($injected->systemPrompt ?? ''),
+                    'error' => $metadata['error'] ?? null,
+                ],
+            ]);
+        } catch (\Throwable $e) {
+            return response()->json(['success' => false, 'error' => $e->getMessage()], 500);
+        }
     }
 }

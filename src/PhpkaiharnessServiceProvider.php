@@ -3,6 +3,7 @@
 namespace Phpkaiharness;
 
 use Illuminate\Contracts\Events\Dispatcher;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\ServiceProvider;
 use Laravel\Ai\AiManager;
@@ -18,8 +19,10 @@ use Phpkaiharness\Core\Registry\ToolRegistry;
 use Phpkaiharness\Llm\LaravelAiClient;
 use Phpkaiharness\Monitor\SqliteMonitorStore;
 use Phpkaiharness\Optimize\QuantumInferenceEngine;
+use Phpkaiharness\Optimize\SemanticCache;
 use Phpkaiharness\Optimize\SqliteSemanticMemory;
 use Phpkaiharness\Session\SessionManager;
+use Phpkaiharness\Support\HarnessConfig;
 
 /**
  * phpkaiharness Service Provider.
@@ -59,7 +62,7 @@ class PhpkaiharnessServiceProvider extends ServiceProvider
                             if (is_string($value) && preg_match('/^[a-zA-Z]:\\\\/', $value)) {
                                 $drive = strtolower($value[0]);
                                 $translated = '/mnt/'.$drive.str_replace('\\', '/', substr($value, 2));
-                                if (! file_exists($translated) && preg_match('/storage[\\\/](.+)$/', $value, $m)) {
+                                if (! file_exists($translated) && preg_match('~storage[\\\\/](.+)$~', $value, $m)) {
                                     $value = storage_path(str_replace('\\', '/', $m[1]));
                                 } else {
                                     $value = $translated;
@@ -69,6 +72,16 @@ class PhpkaiharnessServiceProvider extends ServiceProvider
                     }
                     config(['harness' => array_replace_recursive(config('harness'), $overrides)]);
                 }
+            }
+        }
+
+        // If no harness config overrides exist yet, mirror the host app's System Settings
+        // so the package does not try to call localhost LLM fallbacks on first boot.
+        if (! File::exists($overridePath)) {
+            try {
+                HarnessConfig::syncFromGlobalSettings();
+            } catch (\Throwable $e) {
+                // Non-fatal: continue with defaults
             }
         }
 
@@ -119,6 +132,17 @@ class PhpkaiharnessServiceProvider extends ServiceProvider
             return new SqliteSemanticMemory(
                 $app->make(SqliteMonitorStore::class)->getPdo(),
                 $dbPath
+            );
+        });
+
+        $this->app->singleton(SemanticCache::class, function ($app) {
+            $dbPath = config('harness.cache.db_path') ?: SqliteMonitorStore::defaultDbPath();
+
+            return new SemanticCache(
+                $app->make(SqliteMonitorStore::class)->getPdo(),
+                (float) config('harness.cache.threshold', 0.88),
+                $dbPath,
+                $app->make(SemanticMemoryInterface::class)
             );
         });
 
@@ -209,6 +233,31 @@ class PhpkaiharnessServiceProvider extends ServiceProvider
             }
         } catch (\Throwable $e) {
             // Silence any errors during auto-init to prevent bootstrap failures
+        }
+
+        // Listen to Eloquent model saves/deletes to invalidate the cache automatically
+        if (class_exists(Event::class)) {
+            Event::listen([
+                'eloquent.saved: *',
+                'eloquent.deleted: *',
+                'eloquent.created: *',
+            ], function (string $event, array $models) {
+                foreach ($models as $model) {
+                    $className = get_class($model);
+                    // If it is one of our domain models, invalidate the semantic cache
+                    if (str_starts_with($className, 'App\\Models\\')) {
+                        try {
+                            $cache = app(SemanticCache::class);
+                            $cache->invalidate();
+                            if (function_exists('info')) {
+                                info("Semantic Cache fully invalidated due to mutation of model: {$className}");
+                            }
+                        } catch (\Throwable $e) {
+                            // Non-fatal
+                        }
+                    }
+                }
+            });
         }
     }
 }

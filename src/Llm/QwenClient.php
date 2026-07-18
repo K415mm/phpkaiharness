@@ -289,7 +289,7 @@ class QwenClient implements LlmClientInterface
                 $collector->recordLlmCall($sessionId, $resolvedModel, $payload, $body, $durationMs, $usage);
             }
 
-            return ['content' => $content, 'tool_calls' => $formattedToolCalls];
+            return ['content' => $content, 'tool_calls' => $formattedToolCalls, 'usage' => $usage];
 
         } catch (Exception $e) {
             throw new Exception('Qwen Cloud connection failed: '.$e->getMessage(), 0, $e);
@@ -337,18 +337,22 @@ class QwenClient implements LlmClientInterface
         }
 
         $decoded = json_decode($content, true);
-        if (is_array($decoded) && array_key_exists('thought', $decoded)) {
-            if (! empty($decoded['response'])) {
+        if (is_array($decoded)) {
+            if (array_key_exists('response', $decoded)) {
                 return (string) $decoded['response'];
             }
-            $jsonEnd = strpos($content, '}') + 1;
-            $after = trim(substr($content, $jsonEnd));
+            if (array_key_exists('text', $decoded) && count($decoded) === 1) {
+                return (string) $decoded['text'];
+            }
+            if (array_key_exists('thought', $decoded)) {
+                if (! empty($decoded['response'])) {
+                    return (string) $decoded['response'];
+                }
+                $jsonEnd = strpos($content, '}') + 1;
+                $after = trim(substr($content, $jsonEnd));
 
-            return $after !== '' ? $after : '';
-        }
-
-        if (is_array($decoded) && array_key_exists('text', $decoded) && count($decoded) === 1) {
-            return (string) $decoded['text'];
+                return $after !== '' ? $after : '';
+            }
         }
 
         return $content;

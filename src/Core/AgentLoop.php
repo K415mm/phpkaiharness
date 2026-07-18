@@ -256,6 +256,42 @@ class AgentLoop
         $this->complexityDomain = ComplexityClassifier::classify($userPrompt, $registeredToolNames);
         $this->logger->info('Cynefin Complexity Classification resolved to: '.strtoupper($this->complexityDomain));
 
+        // ── E5: Fast-Path Keyword Routing ─────────────────────────────────────
+        // Short-circuits to a static response when a configured keyword rule
+        // matches — skips LLM, cache, and all pipeline stages entirely.
+        if (function_exists('config')) {
+            try {
+                $keywordRules = config('harness.routing.keyword_rules', []);
+                foreach ($keywordRules as $rule) {
+                    $pattern = $rule['pattern'] ?? '';
+                    $ruleResponse = $rule['response'] ?? '';
+                    if (! empty($pattern) && ! empty($ruleResponse) && @preg_match($pattern, $userPrompt)) {
+                        $this->logger->info("Fast-path keyword match for prompt: {$userPrompt}");
+                        if ($collector && $resolvedSessionId) {
+                            $collector->startSession(
+                                $resolvedSessionId, $userPrompt, 'fast-path-keyword',
+                                $parentSessionId, $interactionIndex, $rootSessionId, $requestId, 'interaction'
+                            );
+                            $collector->recordEvent($resolvedSessionId, 'keyword_route', 'hit',
+                                ['pattern' => $pattern], json_encode(['response' => $ruleResponse]) ?: '{}'
+                            );
+                            $collector->endSession($resolvedSessionId, $ruleResponse, 0, 0);
+                        }
+                        $history[] = ['role' => 'user', 'content' => $userPrompt];
+                        $history[] = ['role' => 'assistant', 'content' => $ruleResponse];
+                        if ($onChunk !== null) {
+                            $onChunk($ruleResponse);
+                        }
+                        $this->dispatch(new AgentFinished($resolvedSessionId, $this->agentName, $ruleResponse, 0, 0));
+
+                        return $ruleResponse;
+                    }
+                }
+            } catch (\Throwable $e) {
+                $this->logger->debug('Fast-path keyword routing failed: '.$e->getMessage());
+            }
+        }
+
         // ── Config Mode: Philosophy vs Force ─────────────────────────────────
         //
         // In FORCE mode  : manager config is used as-is. Dirac domain informs
@@ -309,16 +345,29 @@ class AgentLoop
                 $cacheConfigEnabled = config('harness.feature_graph.nodes.semantic_cache.enabled', config('harness.cache.enabled', config('harness.semantic_cache.enabled', false)));
                 if ($cacheConfigEnabled) {
                     if ($this->semanticCache === null) {
-                        $dbPath = config('harness.cache.db_path', config('harness.semantic_cache.db_path')) ?: SqliteMonitorStore::defaultDbPath();
-                        $semanticMemory = null;
-                        if (function_exists('app') && app()->bound(SemanticMemoryInterface::class)) {
-                            $semanticMemory = app(SemanticMemoryInterface::class);
+                        if (function_exists('app') && app()->bound(SemanticCache::class)) {
+                            $this->semanticCache = app(SemanticCache::class);
+                        } else {
+                            $dbPath = config('harness.cache.db_path', config('harness.semantic_cache.db_path')) ?: SqliteMonitorStore::defaultDbPath();
+                            $semanticMemory = null;
+                            if (function_exists('app') && app()->bound(SemanticMemoryInterface::class)) {
+                                $semanticMemory = app(SemanticMemoryInterface::class);
+                            }
+                            // E7: Use PHP session ID as cache namespace for per-session isolation
+                            $cacheNamespace = 'default';
+                            try {
+                                if (function_exists('session') && session()->isStarted()) {
+                                    $cacheNamespace = session()->getId() ?: 'default';
+                                }
+                            } catch (\Throwable $e) { /* keep default */
+                            }
+                            $this->semanticCache = new SemanticCache(
+                                pdo: new \PDO('sqlite:'.$dbPath),
+                                threshold: (float) config('harness.cache.threshold', config('harness.semantic_cache.threshold', 0.88)),
+                                semanticMemory: $semanticMemory,
+                                namespace: $cacheNamespace
+                            );
                         }
-                        $this->semanticCache = new SemanticCache(
-                            pdo: new \PDO('sqlite:'.$dbPath),
-                            threshold: (float) config('harness.cache.threshold', config('harness.semantic_cache.threshold', 0.88)),
-                            semanticMemory: $semanticMemory
-                        );
                     }
                 } else {
                     // Manager explicitly disabled cache — tear it down if not manually set
@@ -634,6 +683,11 @@ class AgentLoop
 
                 $llmDurationMs = (int) ((microtime(true) - $llmStartTime) * 1000);
                 $this->recordedDetailTypes[] = 'llm_call';
+                // E6: Extract real token usage from the LLM response (returned by QwenClient etc.)
+                $tokenUsage = [
+                    'prompt_tokens' => (int) ($response['usage']['prompt_tokens'] ?? 0),
+                    'completion_tokens' => (int) ($response['usage']['completion_tokens'] ?? 0),
+                ];
                 $this->dispatch(new LlmCallFinished(
                     $resolvedSessionId,
                     $this->agentName,
@@ -642,7 +696,7 @@ class AgentLoop
                     $response['content'] ?? null,
                     $response['tool_calls'] ?? [],
                     $llmDurationMs,
-                    ['prompt_tokens' => 0, 'completion_tokens' => 0]
+                    $tokenUsage
                 ));
             } catch (Exception $e) {
                 $this->logger->error('LLM Chat failed: '.$e->getMessage());
@@ -801,7 +855,7 @@ class AgentLoop
 
                 // ── Cache Invalidation on Mutating Tools ───────────────────────
                 if ($this->semanticCache && $this->isMutatingTool($toolName)) {
-                    $invalidated = $this->semanticCache->invalidate($userPrompt);
+                    $invalidated = $this->semanticCache->invalidate();
                     if ($invalidated > 0 && $collector && $resolvedSessionId) {
                         $collector->recordEvent(
                             $resolvedSessionId,
@@ -886,7 +940,7 @@ class AgentLoop
      */
     protected function ingestQuantumMemory(?string $sessionId, string $prompt, string $response, ?AnalyticsCollectorInterface $collector): void
     {
-        if (! function_exists('config') || ! HarnessConfig::isNodeEnabled('quantum_harness', 'harness.quantum_harness.enabled', false)) {
+        if (! function_exists('config') || ! HarnessConfig::isNodeEnabled('quantum_harness', 'harness.quantum_harness.enabled', true)) {
             return;
         }
 
@@ -907,13 +961,29 @@ class AgentLoop
             $responseId = $nodeBase.'response_'.$timestamp;
             $storedResponse = $engine->storeNode($responseId, 'semantic', $response, $phaseAngle);
 
+            // Link the prompt → response with a directional edge and a bidirectional entanglement pair
+            $storedEdge = false;
+            $storedEntanglement = false;
+            if ($storedPrompt && $storedResponse) {
+                $storedEdge = $engine->storeEdge($promptId, $responseId, 'LEADS_TO', 1.0);
+                $storedEntanglement = $engine->storeEntanglement($promptId, $responseId, 1.0);
+            }
+
             if ($collector && $sessionId && ($storedPrompt || $storedResponse)) {
                 $collector->recordEvent(
                     $sessionId,
                     'quantum_collapse',
                     'QuantumMemoryIngestion',
-                    ['prompt_node' => $promptId, 'response_node' => $responseId, 'stored' => true],
-                    json_encode(['status' => 'Ingested '.((int) $storedPrompt + (int) $storedResponse).' memory nodes'], JSON_UNESCAPED_UNICODE) ?: '{}'
+                    [
+                        'prompt_node' => $promptId,
+                        'response_node' => $responseId,
+                        'edge_stored' => $storedEdge,
+                        'entangled' => $storedEntanglement,
+                        'stored' => true,
+                    ],
+                    json_encode([
+                        'status' => 'Ingested '.((int) $storedPrompt + (int) $storedResponse).' nodes, edge='.($storedEdge ? 'yes' : 'no').', entanglement='.($storedEntanglement ? 'yes' : 'no'),
+                    ], JSON_UNESCAPED_UNICODE) ?: '{}'
                 );
                 $this->recordedDetailTypes[] = 'quantum_collapse';
             }

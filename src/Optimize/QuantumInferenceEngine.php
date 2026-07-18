@@ -2,9 +2,7 @@
 
 namespace Phpkaiharness\Optimize;
 
-use App\Services\AiConfigHelper;
 use Illuminate\Support\Facades\DB;
-use Laravel\Ai\Embeddings;
 use PDO;
 
 class QuantumInferenceEngine
@@ -193,7 +191,7 @@ class QuantumInferenceEngine
             $queryVector = $this->getQueryEmbedding($query);
             if (empty($queryVector)) {
                 // Fallback: use pseudo-embedding so retrieval still works with hash-based similarity
-                $queryVector = $this->generatePseudoEmbedding($query);
+                $queryVector = EmbeddingGenerator::pseudoEmbedding($query);
             }
 
             // Bounded retrieval: limit nodes scanned to prevent performance degradation at scale.
@@ -399,7 +397,7 @@ class QuantumInferenceEngine
             if (empty($embedding)) {
                 // Fallback: generate a deterministic pseudo-embedding from the content hash
                 // This ensures nodes are still stored and can be retrieved by text similarity
-                $embedding = $this->generatePseudoEmbedding($content);
+                $embedding = EmbeddingGenerator::pseudoEmbedding($content);
                 if (function_exists('info') && function_exists('app') && app()->bound('log')) {
                     info('Quantum storeNode: embedding provider unavailable, using pseudo-embedding for node '.$id);
                 }
@@ -438,7 +436,87 @@ class QuantumInferenceEngine
     }
 
     /**
-     * Retrieve query embedding vector using Laravel AI SDK.
+     * Store a directed edge between two memory nodes in the quantum graph.
+     *
+     * @param  string  $sourceId  The source memory node ID.
+     * @param  string  $targetId  The target memory node ID.
+     * @param  string  $edgeType  One of: 'LEADS_TO', 'CONTAINS', 'EXPRESSES', 'INFLUENCES'.
+     * @param  float  $coherenceFactor  Strength of the connection (default 1.0).
+     * @return bool True if stored successfully.
+     */
+    public function storeEdge(string $sourceId, string $targetId, string $edgeType = 'LEADS_TO', float $coherenceFactor = 1.0): bool
+    {
+        try {
+            $pdo = $this->getPdo();
+            $this->initSchema();
+
+            // Derive a deterministic ID from the source/target/type triplet
+            $id = md5($sourceId.'|'.$targetId.'|'.$edgeType);
+
+            $stmt = $pdo->prepare(
+                'INSERT OR REPLACE INTO memory_edges (id, source_id, target_id, edge_type, coherence_factor)
+                 VALUES (:id, :source, :target, :type, :coherence)'
+            );
+            $stmt->execute([
+                ':id' => $id,
+                ':source' => $sourceId,
+                ':target' => $targetId,
+                ':type' => $edgeType,
+                ':coherence' => $coherenceFactor,
+            ]);
+
+            return true;
+        } catch (\Throwable $e) {
+            if (function_exists('info') && function_exists('app') && app()->bound('log')) {
+                info('Quantum storeEdge failed: '.$e->getMessage());
+            }
+
+            return false;
+        }
+    }
+
+    /**
+     * Store a bidirectional quantum entanglement pair between two memory nodes.
+     *
+     * Uses canonical ID ordering (lexicographic) so that (A,B) and (B,A) resolve
+     * to the same row, preventing duplicates.
+     *
+     * @param  string  $nodeAId  First memory node ID.
+     * @param  string  $nodeBId  Second memory node ID.
+     * @param  float  $force  Entanglement strength (default 1.0).
+     * @return bool True if stored successfully.
+     */
+    public function storeEntanglement(string $nodeAId, string $nodeBId, float $force = 1.0): bool
+    {
+        try {
+            $pdo = $this->getPdo();
+            $this->initSchema();
+
+            // Canonical ordering: always store the lexicographically smaller ID as node_a
+            [$a, $b] = $nodeAId < $nodeBId ? [$nodeAId, $nodeBId] : [$nodeBId, $nodeAId];
+
+            $stmt = $pdo->prepare(
+                'INSERT OR REPLACE INTO entanglement_pairs (node_a_id, node_b_id, entanglement_force)
+                 VALUES (:node_a, :node_b, :force)'
+            );
+            $stmt->execute([
+                ':node_a' => $a,
+                ':node_b' => $b,
+                ':force' => $force,
+            ]);
+
+            return true;
+        } catch (\Throwable $e) {
+            if (function_exists('info') && function_exists('app') && app()->bound('log')) {
+                info('Quantum storeEntanglement failed: '.$e->getMessage());
+            }
+
+            return false;
+        }
+    }
+
+    /**
+     * Retrieve query embedding vector using the shared embedding generator.
      */
     protected function getQueryEmbedding(string $text): array
     {
@@ -446,30 +524,7 @@ class QuantumInferenceEngine
             return [];
         }
 
-        if (class_exists(Embeddings::class)) {
-            $provider = config('ai.default_for_embeddings') ?: (config('harness.default.provider') ?: 'ollama');
-            $model = null;
-            if (class_exists('App\Services\AiConfigHelper')) {
-                try {
-                    $cfg = AiConfigHelper::configureEmbeddings();
-                    $provider = $cfg['provider'] ?? $provider;
-                    $model = $cfg['model'] ?? null;
-                } catch (\Throwable $e) {
-                    // Ignore config errors
-                }
-            }
-            try {
-                $response = Embeddings::for([$text])->generate($provider, $model);
-
-                return $response->first() ?? [];
-            } catch (\Throwable $e) {
-                if (function_exists('info') && function_exists('app') && app()->bound('log')) {
-                    info('Embedding generation failed in QuantumInferenceEngine: '.$e->getMessage());
-                }
-            }
-        }
-
-        return [];
+        return EmbeddingGenerator::generate($text);
     }
 
     /**
@@ -530,27 +585,5 @@ class QuantumInferenceEngine
         }
 
         return $dotProduct / (sqrt($normA) * sqrt($normB));
-    }
-
-    /**
-     * Generate a deterministic pseudo-embedding from content hash.
-     * Used as fallback when the embedding provider is unavailable.
-     * Produces a 384-dimensional vector (common small embedding size).
-     *
-     * @return array<float>
-     */
-    protected function generatePseudoEmbedding(string $content): array
-    {
-        $hash = hash('sha256', $content, true);
-        $vector = [];
-        $dimension = 384;
-
-        for ($i = 0; $i < $dimension; $i++) {
-            $byteIndex = $i % strlen($hash);
-            $byte = ord($hash[$byteIndex]);
-            $vector[] = ($byte - 128) / 128.0;
-        }
-
-        return $vector;
     }
 }
