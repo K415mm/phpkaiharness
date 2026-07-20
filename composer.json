@@ -1,5 +1,5 @@
 {
-    "name": "kai/phpkaiharness",
+    "name": "K415mm/phpkaiharness",
     "description": "A pluggable agent harness framework for PHP supporting dynamic tool registries, vector memory, LLM client pipelines, and optional Laravel integration.",
     "keywords": [
         "php",
@@ -19,7 +19,7 @@
     "authors": [
         {
             "name": "kais madi",
-            "email": "kai@example.com"
+            "email": "K415mm@example.com"
         }
     ],
     "support": {
